@@ -16,6 +16,7 @@ from aetherworld.adapters.base import TrajectoryDataset
 from aetherworld.adapters.cloud_autoscaler import CloudAutoscaleEnv
 from aetherworld.adapters.csv_adapter import CSVTrajectoryLoader
 from aetherworld.baselines.reactive_hpa import ReactiveHPABaseline
+from aetherworld.benchmarks.chaos_suite import run_zero_shot_chaos_suite
 from aetherworld.models.latent_dynamics import (
     LatentWorldModel,
     WorldModelTrainer,
@@ -87,10 +88,13 @@ def _collect_training_dataset(
     seed: int,
     episode_len: int = 100,
 ) -> TrajectoryDataset:
-    """Collect exploratory transitions across nominal and chaos-shock episodes."""
+    """Collect exploratory transitions across nominal dynamics without chaos shocks."""
     rng = np.random.default_rng(seed)
-    env = CloudAutoscaleEnv(max_steps=episode_len)
     hpa = ReactiveHPABaseline()
+
+    def _make_env(ep: int) -> CloudAutoscaleEnv:
+        base_rate = float(180.0 + (ep % 5) * 90.0)
+        return CloudAutoscaleEnv(max_steps=episode_len, base_arrival_rate=base_rate)
 
     obs_list: list[np.ndarray] = []
     act_list: list[np.ndarray] = []
@@ -98,16 +102,11 @@ def _collect_training_dataset(
     rew_list: list[float] = []
     done_list: list[bool] = []
 
-    obs, _ = env.reset(seed=seed)
     ep_idx = 0
-    step_in_ep = 0
+    env = _make_env(ep_idx)
+    obs, _ = env.reset(seed=seed)
 
     for _ in range(num_steps):
-        if step_in_ep == 25 and ep_idx % 3 == 1:
-            env.inject_shock({"type": "flash_crowd_5x", "duration": 35})
-        elif step_in_ep == 25 and ep_idx % 3 == 2:
-            env.inject_shock({"type": "node_outage_50pct", "duration": 35})
-
         if rng.random() < 0.55:
             base_act = hpa.select_action(obs)
             noise = rng.normal(0.0, 0.35, size=(env.action_dim,)).astype(np.float32)
@@ -122,10 +121,9 @@ def _collect_training_dataset(
         rew_list.append(float(reward))
         done_list.append(bool(done))
 
-        step_in_ep += 1
         if done:
             ep_idx += 1
-            step_in_ep = 0
+            env = _make_env(ep_idx)
             obs, _ = env.reset(seed=seed + ep_idx)
         else:
             obs = next_obs
@@ -357,6 +355,59 @@ def cmd_plan(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
+def cmd_benchmark(args: argparse.Namespace, console: Console) -> int:
+    """Run Zero-Shot Chaos Suite evaluating ReactiveHPA, NominalPPO, and AetherWorldMPC."""
+    torch.manual_seed(args.seed)
+    env = CloudAutoscaleEnv()
+
+    if args.checkpoint is not None:
+        model, _ = load_checkpoint(args.checkpoint)
+    else:
+        dataset = _collect_training_dataset(num_steps=args.steps, seed=args.seed)
+        model = LatentWorldModel(
+            obs_dim=env.obs_dim,
+            action_dim=env.action_dim,
+            latent_dim=args.latent_dim,
+        )
+        trainer = WorldModelTrainer(model=model, lr=1e-3)
+        trainer.train(dataset=dataset, epochs=args.epochs, batch_size=64)
+
+    results = run_zero_shot_chaos_suite(
+        world_model=model,
+        episodes_per_scenario=args.episodes,
+        train_ppo_steps=args.ppo_steps,
+        seed=args.seed,
+        episode_steps=args.episode_steps,
+        num_candidates=args.candidates,
+    )
+
+    table = Table(
+        title=f"Zero-Shot Chaos Suite ({args.episodes} episodes/scenario)",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Scenario", style="bold magenta", no_wrap=True)
+    table.add_column("Controller", style="bold cyan", no_wrap=True)
+    table.add_column("Mean Return", justify="right")
+    table.add_column("SLA Violation Rate", justify="right")
+    table.add_column("Mean Replicas", justify="right")
+    table.add_column("Mean p99 (ms)", justify="right")
+
+    for scenario, ctrl_map in results.items():
+        for ctrl_name, metrics in ctrl_map.items():
+            table.add_row(
+                scenario,
+                ctrl_name,
+                f"{metrics['mean_return']:.2f}",
+                f"{100.0 * metrics['sla_violation_rate']:.1f}%",
+                f"{metrics['mean_replicas']:.2f}",
+                f"{metrics['mean_p99_ms']:.1f}",
+            )
+
+    console.print(table)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aether-mpc",
@@ -428,6 +479,20 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     plan_parser.add_argument("--checkpoint", type=str, default=None, help="Optional trained checkpoint path.")
 
+    bench_parser = subparsers.add_parser(
+        "benchmark",
+        help="Run Zero-Shot Chaos Suite comparing ReactiveHPA, NominalPPO, and AetherWorldMPC.",
+    )
+    bench_parser.add_argument("--steps", type=int, default=2500, help="World model training transitions.")
+    bench_parser.add_argument("--epochs", type=int, default=15, help="World model training epochs.")
+    bench_parser.add_argument("--episodes", type=int, default=3, help="Evaluation episodes per scenario.")
+    bench_parser.add_argument("--ppo-steps", type=int, default=1500, help="Nominal PPO training steps.")
+    bench_parser.add_argument("--episode-steps", type=int, default=100, help="Steps per evaluation episode.")
+    bench_parser.add_argument("--candidates", type=int, default=128, help="CEM candidate rollouts for MPC.")
+    bench_parser.add_argument("--latent-dim", type=int, default=32, help="Latent state dimensionality.")
+    bench_parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    bench_parser.add_argument("--checkpoint", type=str, default=None, help="Optional trained checkpoint path.")
+
     return parser
 
 
@@ -444,6 +509,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_train(args, console)
     if args.command == "plan":
         return cmd_plan(args, console)
+    if args.command == "benchmark":
+        return cmd_benchmark(args, console)
 
     parser.print_help()
     return 1
