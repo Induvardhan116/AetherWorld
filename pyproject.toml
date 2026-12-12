@@ -15,6 +15,11 @@ dependencies = [
     "rich",
 ]
 
+[project.optional-dependencies]
+gpu = [
+    "triton==3.2.0",
+]
+
 [project.scripts]
 aether-mpc = "aetherworld.cli:main"
 
