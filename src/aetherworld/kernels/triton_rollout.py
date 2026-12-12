@@ -27,6 +27,10 @@ def _next_pow2_min16(n: int) -> int:
     return p
 
 
+def _ceil_multiple(n: int, multiple: int) -> int:
+    return ((n + multiple - 1) // multiple) * multiple
+
+
 def _pad_2d(tensor: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     out = torch.zeros((rows, cols), dtype=tensor.dtype, device=tensor.device)
     r, c = tensor.shape
@@ -48,6 +52,8 @@ if TRITON_AVAILABLE:
         act_ptr,
         out_latents_ptr,
         out_returns_ptr,
+        scratch1_ptr,
+        scratch2_ptr,
         w0_z_ptr,
         w0_a_ptr,
         b0_ptr,
@@ -85,105 +91,195 @@ if TRITON_AVAILABLE:
         stride_ob,
         stride_ot,
         stride_ol,
-        BLOCK_B: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        TILE_H: tl.constexpr,
         PAD_L: tl.constexpr,
         PAD_A: tl.constexpr,
         PAD_H: tl.constexpr,
         PAD_HALF_H: tl.constexpr,
     ):
-        """Fused parallel horizon rollout + discounted return accumulation kernel."""
+        """Fused tiled parallel horizon rollout + discounted return accumulation kernel."""
         pid = tl.program_id(0)
-        offs_b = pid * BLOCK_B + tl.arange(0, BLOCK_B)
+        offs_b = pid * BLOCK_M + tl.arange(0, BLOCK_M)
         mask_b = offs_b < num_candidates
 
         offs_l = tl.arange(0, PAD_L)
         offs_a = tl.arange(0, PAD_A)
-        offs_h = tl.arange(0, PAD_H)
-        offs_hh = tl.arange(0, PAD_HALF_H)
+        offs_tile = tl.arange(0, TILE_H)
 
         mask_l = offs_l < latent_dim
         mask_a = offs_a < action_dim
-        mask_h = offs_h < hidden_dim
-        mask_hh = offs_hh < half_hidden_dim
 
-        # Load initial latent state z_0: [BLOCK_B, PAD_L]
+        # Load initial latent state z_0: [BLOCK_M, PAD_L]
         z_ptrs = z0_ptr + offs_b[:, None] * stride_zb + offs_l[None, :] * stride_zl
         z = tl.load(z_ptrs, mask=mask_b[:, None] & mask_l[None, :], other=0.0)
 
-        # Load transition_net weights
-        w0_z = tl.load(w0_z_ptr + offs_l[:, None] * PAD_H + offs_h[None, :])
-        w0_a = tl.load(w0_a_ptr + offs_a[:, None] * PAD_H + offs_h[None, :])
-        b0 = tl.load(b0_ptr + offs_h)
-        ln1_w = tl.load(ln1_w_ptr + offs_h)
-        ln1_b = tl.load(ln1_b_ptr + offs_h)
-
-        w2 = tl.load(w2_ptr + offs_h[:, None] * PAD_H + offs_h[None, :])
-        b2 = tl.load(b2_ptr + offs_h)
-        ln2_w = tl.load(ln2_w_ptr + offs_h)
-        ln2_b = tl.load(ln2_b_ptr + offs_h)
-
-        w4 = tl.load(w4_ptr + offs_h[:, None] * PAD_L + offs_l[None, :])
         b4 = tl.load(b4_ptr + offs_l)
         lnz_w = tl.load(lnz_w_ptr + offs_l)
         lnz_b = tl.load(lnz_b_ptr + offs_l)
-
-        # Load reward_head & done_head weights
-        rw0_z = tl.load(rw0_z_ptr + offs_l[:, None] * PAD_HALF_H + offs_hh[None, :])
-        rw0_a = tl.load(rw0_a_ptr + offs_a[:, None] * PAD_HALF_H + offs_hh[None, :])
-        rb0 = tl.load(rb0_ptr + offs_hh)
-        rw2 = tl.load(rw2_ptr + offs_hh)
         rb2 = tl.load(rb2_ptr)
-
-        dw0 = tl.load(dw0_ptr + offs_l[:, None] * PAD_HALF_H + offs_hh[None, :])
-        db0 = tl.load(db0_ptr + offs_hh)
-        dw2 = tl.load(dw2_ptr + offs_hh)
         db2 = tl.load(db2_ptr)
 
-        cum_return = tl.zeros((BLOCK_B,), dtype=tl.float32)
-        alive = tl.full((BLOCK_B,), 1.0, dtype=tl.float32)
+        cum_return = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        alive = tl.full((BLOCK_M,), 1.0, dtype=tl.float32)
         discount_factor = 1.0
 
         for t in range(0, horizon):
-            # Load action_t: [BLOCK_B, PAD_A]
-            a_ptrs = act_ptr + offs_b[:, None] * stride_ab + t * stride_at + offs_a[None, :] * stride_aa
+            # Load action_t: [BLOCK_M, PAD_A]
+            a_ptrs = (
+                act_ptr
+                + offs_b[:, None] * stride_ab
+                + t * stride_at
+                + offs_a[None, :] * stride_aa
+            )
             act_t = tl.load(a_ptrs, mask=mask_b[:, None] & mask_a[None, :], other=0.0)
 
-            # Reward head: reward_head([z, act_t])
-            r_pre = (
-                tl.dot(z, rw0_z, allow_tf32=False)
-                + tl.dot(act_t, rw0_a, allow_tf32=False)
-                + rb0[None, :]
-            )
-            r_pre = tl.where(mask_hh[None, :], r_pre, 0.0)
-            r_act = r_pre * tl.sigmoid(r_pre)
-            rew_t = tl.sum(r_act * rw2[None, :], axis=1) + rb2
+            # Reward head: reward_head([z, act_t]) tiled across half_hidden_dim
+            rew_t = tl.full((BLOCK_M,), 0.0, dtype=tl.float32) + rb2
+            for n0 in range(0, PAD_HALF_H, TILE_H):
+                offs_hh = n0 + offs_tile
+                mask_hh = offs_hh < half_hidden_dim
+                rw0z_t = tl.load(rw0_z_ptr + offs_l[:, None] * PAD_HALF_H + offs_hh[None, :])
+                rw0a_t = tl.load(rw0_a_ptr + offs_a[:, None] * PAD_HALF_H + offs_hh[None, :])
+                rb0_t = tl.load(rb0_ptr + offs_hh)
+                rw2_t = tl.load(rw2_ptr + offs_hh)
 
-            # Transition net layer 0 + LayerNorm1 + SiLU
-            h1 = (
-                tl.dot(z, w0_z, allow_tf32=False)
-                + tl.dot(act_t, w0_a, allow_tf32=False)
-                + b0[None, :]
-            )
-            h1_m = tl.where(mask_h[None, :], h1, 0.0)
-            mean1 = tl.sum(h1_m, axis=1) / hidden_dim
-            diff1 = tl.where(mask_h[None, :], h1_m - mean1[:, None], 0.0)
-            var1 = tl.sum(diff1 * diff1, axis=1) / hidden_dim
-            h1_norm = diff1 * tl.rsqrt(var1 + 1e-5)[:, None] * ln1_w[None, :] + ln1_b[None, :]
-            h1_norm = tl.where(mask_h[None, :], h1_norm, 0.0)
-            h1_act = h1_norm * tl.sigmoid(h1_norm)
+                r_pre = (
+                    tl.dot(z, rw0z_t, allow_tf32=False)
+                    + tl.dot(act_t, rw0a_t, allow_tf32=False)
+                    + rb0_t[None, :]
+                )
+                r_pre = tl.where(mask_hh[None, :], r_pre, 0.0)
+                r_act = r_pre * tl.sigmoid(r_pre)
+                rew_t += tl.sum(r_act * rw2_t[None, :], axis=1)
 
-            # Transition net layer 1 + LayerNorm2 + SiLU
-            h2 = tl.dot(h1_act, w2, allow_tf32=False) + b2[None, :]
-            h2_m = tl.where(mask_h[None, :], h2, 0.0)
-            mean2 = tl.sum(h2_m, axis=1) / hidden_dim
-            diff2 = tl.where(mask_h[None, :], h2_m - mean2[:, None], 0.0)
-            var2 = tl.sum(diff2 * diff2, axis=1) / hidden_dim
-            h2_norm = diff2 * tl.rsqrt(var2 + 1e-5)[:, None] * ln2_w[None, :] + ln2_b[None, :]
-            h2_norm = tl.where(mask_h[None, :], h2_norm, 0.0)
-            h2_act = h2_norm * tl.sigmoid(h2_norm)
+            # Transition layer 0 + LayerNorm1 + SiLU (tiled over PAD_H)
+            sum1 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                w0z_t = tl.load(w0_z_ptr + offs_l[:, None] * PAD_H + offs_n[None, :])
+                w0a_t = tl.load(w0_a_ptr + offs_a[:, None] * PAD_H + offs_n[None, :])
+                b0_t = tl.load(b0_ptr + offs_n)
 
-            # Transition net layer 2 + Residual + latent_norm
-            delta_z = tl.dot(h2_act, w4, allow_tf32=False) + b4[None, :]
+                h1_t = (
+                    tl.dot(z, w0z_t, allow_tf32=False)
+                    + tl.dot(act_t, w0a_t, allow_tf32=False)
+                    + b0_t[None, :]
+                )
+                h1_t = tl.where(mask_n[None, :], h1_t, 0.0)
+                tl.store(
+                    scratch1_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    h1_t,
+                    mask=mask_b[:, None] & mask_n[None, :],
+                )
+                sum1 += tl.sum(h1_t, axis=1)
+            mean1 = sum1 / hidden_dim
+
+            var1_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                h1_t = tl.load(
+                    scratch1_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    mask=mask_b[:, None] & mask_n[None, :],
+                    other=0.0,
+                )
+                diff1 = tl.where(mask_n[None, :], h1_t - mean1[:, None], 0.0)
+                var1_sum += tl.sum(diff1 * diff1, axis=1)
+            inv_std1 = tl.rsqrt(var1_sum / hidden_dim + 1e-5)
+
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                h1_t = tl.load(
+                    scratch1_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    mask=mask_b[:, None] & mask_n[None, :],
+                    other=0.0,
+                )
+                ln1_w_t = tl.load(ln1_w_ptr + offs_n)
+                ln1_b_t = tl.load(ln1_b_ptr + offs_n)
+                h1_norm = (h1_t - mean1[:, None]) * inv_std1[:, None] * ln1_w_t[None, :] + ln1_b_t[None, :]
+                h1_norm = tl.where(mask_n[None, :], h1_norm, 0.0)
+                h1_act = h1_norm * tl.sigmoid(h1_norm)
+                tl.store(
+                    scratch1_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    h1_act,
+                    mask=mask_b[:, None] & mask_n[None, :],
+                )
+
+            # Transition layer 1 + LayerNorm2 + SiLU (tiled over PAD_H x PAD_H)
+            sum2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                b2_t = tl.load(b2_ptr + offs_n)
+                h2_t = tl.zeros((BLOCK_M, TILE_H), dtype=tl.float32) + b2_t[None, :]
+                for k0 in range(0, PAD_H, TILE_H):
+                    offs_k = k0 + offs_tile
+                    mask_k = offs_k < hidden_dim
+                    a_k = tl.load(
+                        scratch1_ptr + offs_b[:, None] * PAD_H + offs_k[None, :],
+                        mask=mask_b[:, None] & mask_k[None, :],
+                        other=0.0,
+                    )
+                    w2_kn = tl.load(w2_ptr + offs_k[:, None] * PAD_H + offs_n[None, :])
+                    h2_t += tl.dot(a_k, w2_kn, allow_tf32=False)
+
+                h2_t = tl.where(mask_n[None, :], h2_t, 0.0)
+                tl.store(
+                    scratch2_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    h2_t,
+                    mask=mask_b[:, None] & mask_n[None, :],
+                )
+                sum2 += tl.sum(h2_t, axis=1)
+            mean2 = sum2 / hidden_dim
+
+            var2_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                h2_t = tl.load(
+                    scratch2_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    mask=mask_b[:, None] & mask_n[None, :],
+                    other=0.0,
+                )
+                diff2 = tl.where(mask_n[None, :], h2_t - mean2[:, None], 0.0)
+                var2_sum += tl.sum(diff2 * diff2, axis=1)
+            inv_std2 = tl.rsqrt(var2_sum / hidden_dim + 1e-5)
+
+            for n0 in range(0, PAD_H, TILE_H):
+                offs_n = n0 + offs_tile
+                mask_n = offs_n < hidden_dim
+                h2_t = tl.load(
+                    scratch2_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    mask=mask_b[:, None] & mask_n[None, :],
+                    other=0.0,
+                )
+                ln2_w_t = tl.load(ln2_w_ptr + offs_n)
+                ln2_b_t = tl.load(ln2_b_ptr + offs_n)
+                h2_norm = (h2_t - mean2[:, None]) * inv_std2[:, None] * ln2_w_t[None, :] + ln2_b_t[None, :]
+                h2_norm = tl.where(mask_n[None, :], h2_norm, 0.0)
+                h2_act = h2_norm * tl.sigmoid(h2_norm)
+                tl.store(
+                    scratch2_ptr + offs_b[:, None] * PAD_H + offs_n[None, :],
+                    h2_act,
+                    mask=mask_b[:, None] & mask_n[None, :],
+                )
+
+            # Transition layer 2 + Residual + latent_norm
+            delta_z = tl.zeros((BLOCK_M, PAD_L), dtype=tl.float32) + b4[None, :]
+            for k0 in range(0, PAD_H, TILE_H):
+                offs_k = k0 + offs_tile
+                mask_k = offs_k < hidden_dim
+                h2_k = tl.load(
+                    scratch2_ptr + offs_b[:, None] * PAD_H + offs_k[None, :],
+                    mask=mask_b[:, None] & mask_k[None, :],
+                    other=0.0,
+                )
+                w4_kl = tl.load(w4_ptr + offs_k[:, None] * PAD_L + offs_l[None, :])
+                delta_z += tl.dot(h2_k, w4_kl, allow_tf32=False)
+
             z_raw = z + delta_z
             z_m = tl.where(mask_l[None, :], z_raw, 0.0)
             mean_z = tl.sum(z_m, axis=1) / latent_dim
@@ -192,16 +288,27 @@ if TRITON_AVAILABLE:
             z = diff_z * tl.rsqrt(var_z + 1e-5)[:, None] * lnz_w[None, :] + lnz_b[None, :]
             z = tl.where(mask_l[None, :], z, 0.0)
 
-            # Done head: sigmoid(done_head(z_next))
-            d_pre = tl.dot(z, dw0, allow_tf32=False) + db0[None, :]
-            d_pre = tl.where(mask_hh[None, :], d_pre, 0.0)
-            d_act = d_pre * tl.sigmoid(d_pre)
-            done_logit = tl.sum(d_act * dw2[None, :], axis=1) + db2
+            # Done head: sigmoid(done_head(z_next)) tiled across half_hidden_dim
+            done_logit = tl.full((BLOCK_M,), 0.0, dtype=tl.float32) + db2
+            for n0 in range(0, PAD_HALF_H, TILE_H):
+                offs_hh = n0 + offs_tile
+                mask_hh = offs_hh < half_hidden_dim
+                dw0_t = tl.load(dw0_ptr + offs_l[:, None] * PAD_HALF_H + offs_hh[None, :])
+                db0_t = tl.load(db0_ptr + offs_hh)
+                dw2_t = tl.load(dw2_ptr + offs_hh)
+
+                d_pre = tl.dot(z, dw0_t, allow_tf32=False) + db0_t[None, :]
+                d_pre = tl.where(mask_hh[None, :], d_pre, 0.0)
+                d_act = d_pre * tl.sigmoid(d_pre)
+                done_logit += tl.sum(d_act * dw2_t[None, :], axis=1)
             done_prob = tl.sigmoid(done_logit)
 
             # Store predicted z_next into out_latents[b, t, :]
             out_ptrs = (
-                out_latents_ptr + offs_b[:, None] * stride_ob + t * stride_ot + offs_l[None, :] * stride_ol
+                out_latents_ptr
+                + offs_b[:, None] * stride_ob
+                + t * stride_ot
+                + offs_l[None, :] * stride_ol
             )
             tl.store(out_ptrs, z, mask=mask_b[:, None] & mask_l[None, :])
 
@@ -227,9 +334,9 @@ class TritonRolloutEngine:
         first_param = next(world_model.parameters())
         self.device = first_param.device
         self._supported_dims = (
-            world_model.latent_dim <= 128
-            and world_model.hidden_dim <= 256
-            and world_model.action_dim <= 64
+            world_model.latent_dim <= 64
+            and world_model.hidden_dim <= 512
+            and world_model.action_dim <= 32
         )
 
         self._use_triton = bool(
@@ -240,8 +347,16 @@ class TritonRolloutEngine:
             and self._supported_dims
         )
         self.backend_name: str = "triton" if self._use_triton else "pytorch_fallback"
+        self._tile_h: int = 32
+        self._block_m: int = 16
+        self._num_stages: int = 1
+        self._num_warps: int = 4
         self._packed_weights: dict[str, Any] = {}
+
         if self._use_triton:
+            props = torch.cuda.get_device_properties(self.device)
+            smem_per_block = int(getattr(props, "shared_memory_per_block", 49152))
+            self._block_m = 16 if smem_per_block <= 65536 else 32
             self.refresh_weights()
 
     def refresh_weights(self) -> None:
@@ -257,8 +372,8 @@ class TritonRolloutEngine:
 
         pad_l = _next_pow2_min16(l_dim)
         pad_a = _next_pow2_min16(a_dim)
-        pad_h = _next_pow2_min16(h_dim)
-        pad_hh = _next_pow2_min16(hh_dim)
+        pad_h = _ceil_multiple(h_dim, self._tile_h)
+        pad_hh = _ceil_multiple(hh_dim, self._tile_h)
 
         with torch.no_grad():
             w0 = wm.transition_net[0].weight.detach().float()  # (H, L+A)
@@ -366,58 +481,79 @@ class TritonRolloutEngine:
         )
 
         pw = self._packed_weights
-        block_b = 16
-        grid = (triton.cdiv(num_candidates, block_b),)
+        scratch1 = torch.empty(
+            (num_candidates, pw["pad_h"]),
+            dtype=torch.float32,
+            device=z0_f.device,
+        )
+        scratch2 = torch.empty(
+            (num_candidates, pw["pad_h"]),
+            dtype=torch.float32,
+            device=z0_f.device,
+        )
+
+        grid = (triton.cdiv(num_candidates, self._block_m),)
         discount = float(self.world_model.gamma if gamma is None else gamma)
 
-        _triton_step_and_score_kernel[grid](
-            z0_f,
-            act_f,
-            out_latents,
-            out_returns,
-            pw["w0_z"],
-            pw["w0_a"],
-            pw["b0"],
-            pw["ln1_w"],
-            pw["ln1_b"],
-            pw["w2"],
-            pw["b2"],
-            pw["ln2_w"],
-            pw["ln2_b"],
-            pw["w4"],
-            pw["b4"],
-            pw["lnz_w"],
-            pw["lnz_b"],
-            pw["rw0_z"],
-            pw["rw0_a"],
-            pw["rb0"],
-            pw["rw2"],
-            pw["rb2"],
-            pw["dw0"],
-            pw["db0"],
-            pw["dw2"],
-            pw["db2"],
-            num_candidates,
-            horizon,
-            self.world_model.latent_dim,
-            self.world_model.action_dim,
-            self.world_model.hidden_dim,
-            self.world_model.hidden_dim // 2,
-            discount,
-            z0_f.stride(0),
-            z0_f.stride(1),
-            act_f.stride(0),
-            act_f.stride(1),
-            act_f.stride(2),
-            out_latents.stride(0),
-            out_latents.stride(1),
-            out_latents.stride(2),
-            BLOCK_B=block_b,
-            PAD_L=pw["pad_l"],
-            PAD_A=pw["pad_a"],
-            PAD_H=pw["pad_h"],
-            PAD_HALF_H=pw["pad_hh"],
-        )
+        try:
+            _triton_step_and_score_kernel[grid](
+                z0_f,
+                act_f,
+                out_latents,
+                out_returns,
+                scratch1,
+                scratch2,
+                pw["w0_z"],
+                pw["w0_a"],
+                pw["b0"],
+                pw["ln1_w"],
+                pw["ln1_b"],
+                pw["w2"],
+                pw["b2"],
+                pw["ln2_w"],
+                pw["ln2_b"],
+                pw["w4"],
+                pw["b4"],
+                pw["lnz_w"],
+                pw["lnz_b"],
+                pw["rw0_z"],
+                pw["rw0_a"],
+                pw["rb0"],
+                pw["rw2"],
+                pw["rb2"],
+                pw["dw0"],
+                pw["db0"],
+                pw["dw2"],
+                pw["db2"],
+                num_candidates,
+                horizon,
+                self.world_model.latent_dim,
+                self.world_model.action_dim,
+                self.world_model.hidden_dim,
+                self.world_model.hidden_dim // 2,
+                discount,
+                z0_f.stride(0),
+                z0_f.stride(1),
+                act_f.stride(0),
+                act_f.stride(1),
+                act_f.stride(2),
+                out_latents.stride(0),
+                out_latents.stride(1),
+                out_latents.stride(2),
+                BLOCK_M=self._block_m,
+                TILE_H=self._tile_h,
+                PAD_L=pw["pad_l"],
+                PAD_A=pw["pad_a"],
+                PAD_H=pw["pad_h"],
+                PAD_HALF_H=pw["pad_hh"],
+                num_stages=self._num_stages,
+                num_warps=self._num_warps,
+            )
+        except Exception:
+            self._use_triton = False
+            self.backend_name = "pytorch_fallback"
+            return self.world_model.rollout_latent(z_0, action_sequences, gamma=gamma)
+
         return out_latents, out_returns
 
     def __call__(
