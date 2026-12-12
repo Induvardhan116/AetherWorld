@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aetherworld"
+version = "0.1.0"
+description = "Domain-agnostic Latent Dynamics World Model and GPU-accelerated Model Predictive Control (MPC) library and CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "numpy",
+    "pandas",
+    "pytest",
+    "rich",
+]
+
+[project.scripts]
+aether-mpc = "aetherworld.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
